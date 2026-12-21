@@ -565,79 +565,85 @@ def validate_ai_content_against_source(data, source_text):
     return True
 
 
+
 def restore_source_wording(data, source_text):
     """
-    If the model lightly rewrites a responsibility, restore the closest original
-    source line verbatim. This is deliberately conservative: unrelated or weak
-    matches are left untouched and the strict validator will reject them.
+    Restore the closest original source wording when the model
+    lightly rewrites a responsibility. Weak matches remain untouched.
     """
-    
-source_lines = [
-    line.strip(" \t•-*")
-    for line in str(source_text or "").splitlines()
-    if len(_source_norm(line).split()) >= 8
-]
 
-source_lines = list(dict.fromkeys(source_lines))
+    source_lines = [
+        line.strip(" \t•-*")
+        for line in str(source_text or "").splitlines()
+        if len(_source_norm(line).split()) >= 8
+    ]
 
-# Normalize source lines once instead of repeating the
-# same normalization for every responsibility comparison.
-normalized_sources = [
-    (line, _source_norm(line))
-    for line in source_lines
-]
+    source_lines = list(dict.fromkeys(source_lines))
 
-def closest_source(value):
-    candidate = _source_norm(value)
+    # Normalize source lines once to reduce repeated processing.
+    normalized_sources = [
+        (line, _source_norm(line))
+        for line in source_lines
+    ]
 
-    if not candidate:
-        return None, 0.0
+    def closest_source(value):
+        candidate = _source_norm(value)
 
-    best_line, best_score = None, 0.0
+        if not candidate:
+            return None, 0.0
 
-    for line, normalized_line in normalized_sources:
+        best_line, best_score = None, 0.0
 
-        # Avoid comparing text with substantially different lengths.
-        if abs(len(normalized_line) - len(candidate)) > max(
-            45, int(len(candidate) * 0.45)
-        ):
-            continue
+        for line, normalized_line in normalized_sources:
 
-        matcher = difflib.SequenceMatcher(
-            None, candidate, normalized_line
-        )
+            # Skip substantially different lengths.
+            if abs(len(normalized_line) - len(candidate)) > max(
+                45, int(len(candidate) * 0.45)
+            ):
+                continue
 
-        # Fast upper-bound checks before expensive full comparison.
-        if matcher.real_quick_ratio() < best_score:
-            continue
+            matcher = difflib.SequenceMatcher(
+                None, candidate, normalized_line
+            )
 
-        if matcher.quick_ratio() < best_score:
-            continue
+            if matcher.real_quick_ratio() < best_score:
+                continue
 
-        score = matcher.ratio()
+            if matcher.quick_ratio() < best_score:
+                continue
 
-        if score > best_score:
-            best_line, best_score = line, score
+            score = matcher.ratio()
 
-    return best_line, best_score
+            if score > best_score:
+                best_line, best_score = line, score
 
+        return best_line, best_score
 
     def walk(value, key=None):
         if isinstance(value, dict):
             for child_key, child in value.items():
                 value[child_key] = walk(child, child_key)
             return value
+
         if isinstance(value, list):
             return [walk(item, key) for item in value]
+
         if key == "responsibilities" and isinstance(value, str):
             source_line, score = closest_source(value)
+
             if source_line and score >= 0.90:
                 if _source_norm(value) != _source_norm(source_line):
-                    print(f"[SOURCE WORDING RESTORED] responsibility matched source (similarity={score:.3f})")
+                    print(
+                        f"[SOURCE WORDING RESTORED] "
+                        f"responsibility matched source "
+                        f"(similarity={score:.3f})"
+                    )
                 return source_line
+
         return value
 
     return walk(data)
+
 
 
 def correct_and_structure_resume(raw_text):
