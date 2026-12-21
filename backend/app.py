@@ -571,27 +571,56 @@ def restore_source_wording(data, source_text):
     source line verbatim. This is deliberately conservative: unrelated or weak
     matches are left untouched and the strict validator will reject them.
     """
-    source_lines = [
-        line.strip(" \\t•-*")
-        for line in str(source_text or "").splitlines()
-        if len(_source_norm(line).split()) >= 8
-    ]
-    source_lines = list(dict.fromkeys(source_lines))
+    
+source_lines = [
+    line.strip(" \t•-*")
+    for line in str(source_text or "").splitlines()
+    if len(_source_norm(line).split()) >= 8
+]
 
-    def closest_source(value):
-        candidate = _source_norm(value)
-        if not candidate:
-            return None, 0.0
-        best_line, best_score = None, 0.0
-        for line in source_lines:
-            normalized_line = _source_norm(line)
-            # Avoid replacing a short responsibility with a whole unrelated row.
-            if abs(len(normalized_line) - len(candidate)) > max(45, int(len(candidate) * 0.45)):
-                continue
-            score = difflib.SequenceMatcher(None, candidate, normalized_line).ratio()
-            if score > best_score:
-                best_line, best_score = line, score
-        return best_line, best_score
+source_lines = list(dict.fromkeys(source_lines))
+
+# Normalize source lines once instead of repeating the
+# same normalization for every responsibility comparison.
+normalized_sources = [
+    (line, _source_norm(line))
+    for line in source_lines
+]
+
+def closest_source(value):
+    candidate = _source_norm(value)
+
+    if not candidate:
+        return None, 0.0
+
+    best_line, best_score = None, 0.0
+
+    for line, normalized_line in normalized_sources:
+
+        # Avoid comparing text with substantially different lengths.
+        if abs(len(normalized_line) - len(candidate)) > max(
+            45, int(len(candidate) * 0.45)
+        ):
+            continue
+
+        matcher = difflib.SequenceMatcher(
+            None, candidate, normalized_line
+        )
+
+        # Fast upper-bound checks before expensive full comparison.
+        if matcher.real_quick_ratio() < best_score:
+            continue
+
+        if matcher.quick_ratio() < best_score:
+            continue
+
+        score = matcher.ratio()
+
+        if score > best_score:
+            best_line, best_score = line, score
+
+    return best_line, best_score
+
 
     def walk(value, key=None):
         if isinstance(value, dict):
