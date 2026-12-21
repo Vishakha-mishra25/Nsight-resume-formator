@@ -1,0 +1,13 @@
+flask
+openai
+flask-cors
+python-dotenv
+python-docx
+pdfplumber
+PyMuPDF
+docx2pdf; sys_platform == "win32" or sys_platform == "darwin"
+pywin32; sys_platform == "win32"
+# optional
+pyspellchecker      # spelling flags for human review (text is never changed)
+pytesseract         # OCR for scanned PDFs (also needs the Tesseract program installed)
+Pillow

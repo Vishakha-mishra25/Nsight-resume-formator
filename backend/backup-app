@@ -1,0 +1,962 @@
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from openai import OpenAI
+import os, io, sys, shutil, subprocess, tempfile, json, traceback
+import sharepoint
+import os
+
+app = Flask(__name__)
+CORS(app)
+
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
+LOGO_PATH     = os.path.join(BASE_DIR, "nsight_logo.jpg")      # left  header image
+CONTACT_PATH  = os.path.join(BASE_DIR, "nsight_contact.png")   # right header image
+DIVIDER_PATH  = os.path.join(BASE_DIR, "nsight_divider.png")   # footer divider line
+
+
+# ── Startup image check ──
+print(f"[STARTUP] BASE_DIR: {BASE_DIR}")
+print(f"[STARTUP] Logo    : {LOGO_PATH} → exists={os.path.exists(LOGO_PATH)}")
+print(f"[STARTUP] Contact : {CONTACT_PATH} → exists={os.path.exists(CONTACT_PATH)}")
+print(f"[STARTUP] Divider : {DIVIDER_PATH} → exists={os.path.exists(DIVIDER_PATH)}")
+
+
+# ════════════════════════════════════════════════════
+# DATA NORMALIZER  (fixes: 'list' object has no attribute 'strip')
+# ════════════════════════════════════════════════════
+
+def to_text(v):
+    """Always return a clean string, whatever the AI gave us."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, (list, tuple)):
+        return ", ".join(t for t in (to_text(x) for x in v) if t)
+    if isinstance(v, dict):
+        return ", ".join(f"{k}: {to_text(x)}" for k, x in v.items() if to_text(x))
+    return str(v).strip()
+
+
+def to_list(v):
+    """Always return a list of non-empty strings."""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v.strip()] if v.strip() else []
+    if isinstance(v, (list, tuple)):
+        return [t for t in (to_text(x) for x in v) if t]
+    return [to_text(v)]
+
+
+def normalize_resume(d):
+    d = d or {}
+    out = {k: to_text(d.get(k)) for k in ["name", "title", "email", "phone", "location"]}
+    out["summary"]        = to_list(d.get("summary"))
+    out["key_points"]     = to_list(d.get("key_points"))
+    out["accomplishments"] = to_list(d.get("accomplishments"))
+
+    career = []
+    for c in d.get("career_timeline") or []:
+        if isinstance(c, dict):
+            career.append({
+                "company":  to_text(c.get("company")),
+                "duration": to_text(c.get("duration")),
+            })
+        elif to_text(c):
+            career.append({"company": to_text(c), "duration": ""})
+    out["career_timeline"] = career
+    out["certifications"] = to_list(d.get("certifications"))
+
+    skills = []
+    for s in d.get("technical_skills") or []:
+        if isinstance(s, dict):
+            skills.append({"category": to_text(s.get("category")), "detail": to_text(s.get("detail"))})
+        else:
+            skills.append({"category": "", "detail": to_text(s)})
+    out["technical_skills"] = skills
+
+    edu = []
+    for e in d.get("education") or []:
+        if isinstance(e, dict):
+            edu.append({k: to_text(e.get(k)) for k in ["institution", "location", "year", "degree"]})
+        else:
+            edu.append({"institution": to_text(e), "location": "", "year": "", "degree": ""})
+    out["education"] = edu
+
+    def norm_entries(items):
+        res = []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            entry = {k: to_text(it.get(k)) for k in
+                     ["duration", "role", "company", "location", "project",
+                      "client", "technologies", "about_client"]}
+            entry["responsibilities"] = to_list(it.get("responsibilities"))
+            res.append(entry)
+        return res
+
+    out["professional_experience"] = norm_entries(d.get("professional_experience"))
+    out["projects"]                = norm_entries(d.get("projects"))
+    return out
+
+import re
+
+def build_download_name(data, fallback="resume"):
+    """Returns 'Name_Role' (no extension), safe for filenames."""
+    def clean(s):
+        s = re.sub(r'[\\/:*?"<>|]', "", s or "")     # remove illegal filename chars
+        s = re.sub(r"\s+", "_", s.strip())            # spaces -> underscores
+        return s.strip("._")
+    name  = clean(to_text(data.get("name")))
+    role  = clean(to_text(data.get("title")))
+    parts = [p for p in (name,) if p]
+    return "_".join(parts) if parts else fallback
+
+def build_db_row(data):
+    """Builds the row dict for the SharePoint candidate database from normalized resume data."""
+    skills = data.get("technical_skills", [])
+    skills_text = "; ".join(
+        f"{s.get('category')}: {s.get('detail')}" if s.get('category') else s.get('detail', '')
+        for s in skills if s.get('detail') or s.get('category')
+    )
+    return {
+        "Name": data.get("name", ""),
+        "Role": data.get("title", ""),
+        "Email": data.get("email", ""),
+        "Phone": data.get("phone", ""),
+        "Location": data.get("location", ""),
+        "Technical Skills": skills_text,
+    }
+
+
+# ════════════════════════════════════════════════════
+# TEXT EXTRACTION
+# ════════════════════════════════════════════════════
+
+def extract_from_docx(file_bytes):
+    tmp = os.path.join(tempfile.gettempdir(), "raw_resume.docx")
+    with open(tmp, "wb") as f:
+        f.write(file_bytes)
+    text = ""
+    try:
+        from docx import Document
+        doc = Document(tmp)
+        lines = []
+        for p in doc.paragraphs:
+            if p.text.strip():
+                lines.append(p.text.strip())
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    if cell.text.strip():
+                        lines.append(cell.text.strip())
+        text = "\n".join(lines)
+    except Exception as e:
+        print(f"python-docx failed: {e}")
+    if not text.strip():
+        try:
+            import docx2txt
+            text = docx2txt.process(tmp)
+        except Exception as e:
+            print(f"docx2txt failed: {e}")
+    return text
+
+
+def extract_from_pdf(file_bytes):
+    text = ""
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page in pdf.pages:
+                t = page.extract_text()
+                if t:
+                    text += t + "\n"
+        if text.strip():
+            return text
+    except Exception as e:
+        print(f"pdfplumber failed: {e}")
+    try:
+        import fitz
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        for page in doc:
+            text += page.get_text() + "\n"
+        doc.close()
+        if text.strip():
+            return text
+    except Exception as e:
+        print(f"PyMuPDF failed: {e}")
+    try:
+        import PyPDF2
+        reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
+        for page in reader.pages:
+            t = page.extract_text()
+            if t:
+                text += t + "\n"
+        if text.strip():
+            return text
+    except Exception as e:
+        print(f"PyPDF2 failed: {e}")
+    return text
+
+
+# ════════════════════════════════════════════════════
+# AI — GRAMMAR/SPELLING ONLY, FULL CONTENT PRESERVED
+# ════════════════════════════════════════════════════
+
+SYSTEM_PROMPT = """You are a professional resume editor. ONLY fix spelling and grammar.
+DO NOT remove, summarize, or shorten ANY content. Preserve ALL bullet points, projects, and details.
+Return ONLY valid JSON. Do not wrap the JSON in markdown. Do not include explanations. Do not include any text before or after the JSON.
+
+TECHNICAL SKILLS RULES:
+- Only tools, technologies, platforms
+- "detail" must be a single comma-separated STRING, never a list
+
+TYPE RULES:
+- Every field marked as a string MUST be a plain string, never a list or object.
+- Only "summary", "key_points", "certifications" and "responsibilities" are lists (of strings).
+
+SECTION MAPPING RULES:
+- Treat "Notable Accomplishments", "Accomplishments", "Achievements", "Key Achievements", and "Awards & Achievements" as the SAME section. Extract all their bullet points into "accomplishments".
+- Treat "Career Timeline", "Career Path", "Career Progression", and "Employment Timeline" as the SAME section. Extract company + duration pairs into "career_timeline".
+- If a resume has NO such section, return an empty list for that field — do not invent content.
+
+Preserve every project, responsibility, certification, skill, education, career timeline entry, accomplishment, company name and bullet point.
+
+JSON structure:
+{
+  "name": "Full Name",
+  "title": "Job Title",
+  "email": "email",
+  "phone": "phone",
+  "location": "City, Country",
+  "summary": ["line 1", "line 2"],
+  "key_points": ["point 1", "point 2"],
+  "technical_skills": [
+    {"category": "Category Name", "detail": "detail text"}
+  ],
+  "accomplishments": ["accomplishment 1", "accomplishment 2"],
+  "certifications": ["cert 1", "cert 2"],
+  "education": [
+    {"institution": "Name", "location": "City", "year": "YYYY-YYYY", "degree": "Degree"}
+  ],
+  "career_timeline": [
+    {"company": "Company Name", "duration": "Mon YYYY – Mon YYYY"}
+  ],
+  "professional_experience": [
+    {
+      "company": "Company Name",
+      "location": "City, Country",
+      "role": "Role Title",
+      "duration": "Mon YYYY to Mon YYYY",
+      "responsibilities": ["resp 1", "resp 2"]
+    }
+  ],
+  "projects": [
+    {
+      "duration": "Mon YYYY to Mon YYYY",
+      "role": "Role Title",
+      "project": "Project Name",
+      "client": "Client Name",
+      "technologies": "Technologies Used",
+      "about_client": "description",
+      "responsibilities": ["resp 1", "resp 2"]
+    }
+  ]
+}"""
+
+
+def correct_and_structure_resume(raw_text):
+    MAX_CHARS = 40000
+    if len(raw_text) > MAX_CHARS:
+        print(f"Text truncated {len(raw_text)} → {MAX_CHARS}")
+        raw_text = raw_text[:MAX_CHARS]
+
+    try:
+        response = client.chat.completions.create(
+            model="gpt-5.4-mini",
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Fix grammar/spelling only. Extract ALL content. Return ONLY JSON:\n\n{raw_text}"
+                }
+            ],
+            max_completion_tokens=16000,
+            reasoning_effort="low"
+        )
+
+        raw = (response.choices[0].message.content or "").strip()
+        print(f"AI response: {len(raw)} chars")
+
+        if "```" in raw:
+            for part in raw.split("```"):
+                part = part.strip()
+                if part.startswith("json"):
+                    part = part[4:].strip()
+                if part.startswith("{"):
+                    raw = part
+                    break
+
+        start = raw.find("{")
+        end   = raw.rfind("}") + 1
+        if start != -1 and end > start:
+            raw = raw[start:end]
+
+        return json.loads(raw)
+
+    except json.JSONDecodeError as e:
+        print(f"JSON error: {e}")
+        return None          # let the route return a proper error instead of an empty resume
+    except Exception as e:
+        print(f"AI Error: {e}")
+        traceback.print_exc()
+        return None
+
+
+# ════════════════════════════════════════════════════
+# DOCX GENERATION — EXACT NSIGHT TEMPLATE
+# ════════════════════════════════════════════════════
+
+def add_page_number_field(paragraph, font_size=10, font_name="Times New Roman", color=None):
+    """Inserts a 'Page X of Y' page number field into a paragraph."""
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    from docx.shared import Pt
+ 
+    def add_text(text):
+        run = paragraph.add_run(text)
+        run.font.size = Pt(font_size)
+        run.font.name = font_name
+        if color:
+            run.font.color.rgb = color
+        return run
+ 
+    def add_field_run(instr_text):
+        run = paragraph.add_run()
+        run.font.size = Pt(font_size)
+        run.font.name = font_name
+        if color:
+            run.font.color.rgb = color
+ 
+        fldChar_begin = OxmlElement('w:fldChar')
+        fldChar_begin.set(qn('w:fldCharType'), 'begin')
+ 
+        instrText = OxmlElement('w:instrText')
+        instrText.set(qn('xml:space'), 'preserve')
+        instrText.text = instr_text
+ 
+        fldChar_sep = OxmlElement('w:fldChar')
+        fldChar_sep.set(qn('w:fldCharType'), 'separate')
+ 
+        fldChar_end = OxmlElement('w:fldChar')
+        fldChar_end.set(qn('w:fldCharType'), 'end')
+ 
+        run._r.append(fldChar_begin)
+        run._r.append(instrText)
+        run._r.append(fldChar_sep)
+        run._r.append(fldChar_end)
+ 
+    add_text("Page ")
+    add_field_run("PAGE")
+    add_text(" of ")
+    add_field_run("NUMPAGES")
+
+
+def generate_nsight_docx(data):
+    data = normalize_resume(data)   # ✅ guarantees strings/lists everywhere
+
+    from docx import Document
+    from docx.shared import Pt, RGBColor, Inches, Twips
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    # ── Exact Nsight template colors ──
+    NAVY     = RGBColor(0x1C, 0x35, 0x57)
+    BLUE     = RGBColor(0x1A, 0x6F, 0xC4)
+    BLACK    = RGBColor(0x00, 0x00, 0x00)
+    DARK     = RGBColor(0x1A, 0x1A, 0x2E)
+    MID      = RGBColor(0x2C, 0x3E, 0x60)
+    GREY     = RGBColor(0x44, 0x44, 0x44)
+
+    FONT     = "Calibri"
+    SIZE     = 11
+    NAME_SZ  = 11
+    TITLE_SZ = 11
+
+    doc = Document()
+
+    normal = doc.styles["Normal"]
+    normal.paragraph_format.space_before = Pt(0)
+    normal.paragraph_format.space_after = Pt(0)
+    normal.paragraph_format.line_spacing = 1
+
+    # ── Page setup ──
+    section = doc.sections[0]
+    section.page_width    = Inches(8.5)
+    section.page_height   = Inches(11)
+    section.top_margin    = Inches(0.7)
+    section.bottom_margin = Inches(1.0)
+    section.left_margin   = Inches(1.0)
+    section.right_margin  = Inches(1.0)
+    section.header_distance = Inches(0.08)
+    section.footer_distance = Inches(0.15)
+
+    # ─────────────────────────────────────────
+    # HELPER FUNCTIONS
+    # ─────────────────────────────────────────
+
+    def sp(para, before=0, after=0):
+        para.paragraph_format.space_before = Pt(before)
+        para.paragraph_format.space_after  = Pt(after)
+
+    def add_run(para, text, bold=False, italic=False,
+                size=SIZE, color=DARK, font=FONT):
+        r = para.add_run(text)
+        r.bold        = bold
+        r.italic      = italic
+        r.font.name   = font
+        r.font.size   = Pt(size)
+        r.font.color.rgb = color
+        return r
+
+    def section_header(title):
+        p = doc.add_paragraph()
+        sp(p, before=10, after=0)
+        p.paragraph_format.left_indent = Pt(0)
+        add_run(p, title, bold=True, size=SIZE, color=DARK)
+        return p
+
+    def bullet_para(text, indent_pt=20, hang_pt=10):
+        p = doc.add_paragraph()
+        sp(p, before=0, after=2)
+        p.paragraph_format.left_indent = Pt(36)
+        p.paragraph_format.first_line_indent = Pt(-18)
+        add_run(p, "\u2022\t" + text, size=SIZE, color=DARK)
+        return p
+
+    # ─────────────────────────────────────────
+    # HEADER — logo left, empty center, Nsight contact right
+    # ─────────────────────────────────────────
+    hdr = section.header
+    for p in hdr.paragraphs:
+        p.clear()
+
+    from docx.oxml import parse_xml as _parse_xml
+    NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    tbl_xml = f'''<w:tbl {NS}>
+      <w:tblPr>
+        <w:tblW w:w="9360" w:type="dxa"/>
+        <w:tblBorders>
+          <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="3120"/>
+        <w:gridCol w:w="3120"/>
+        <w:gridCol w:w="3120"/>
+      </w:tblGrid>
+      <w:tr>
+        <w:trPr><w:trHeight w:val="300"/></w:trPr>
+        <w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/><w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="1" w:color="1A6FC4"/></w:tcBorders><w:vAlign w:val="bottom"/></w:tcPr>
+          <w:p><w:pPr><w:pStyle w:val="Header"/><w:spacing w:before="0" w:after="0"/></w:pPr></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/><w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="1" w:color="1A6FC4"/></w:tcBorders><w:vAlign w:val="bottom"/></w:tcPr>
+          <w:p><w:pPr><w:pStyle w:val="Header"/><w:jc w:val="center"/><w:spacing w:before="0" w:after="0"/></w:pPr></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="3120" w:type="dxa"/><w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="1" w:color="1A6FC4"/></w:tcBorders><w:vAlign w:val="bottom"/></w:tcPr>
+          <w:p><w:pPr><w:pStyle w:val="Header"/><w:jc w:val="right"/><w:spacing w:before="0" w:after="0"/></w:pPr></w:p></w:tc>
+      </w:tr>
+    </w:tbl>'''
+
+    tbl_el = _parse_xml(tbl_xml)
+    hdr._element.append(tbl_el)
+
+    W      = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    tcs    = tbl_el.findall(f"{W}tr/{W}tc")
+    left_p = tcs[0].find(f"{W}p")
+    right_p= tcs[2].find(f"{W}p")
+
+    hdr_p = hdr.paragraphs[0]
+    if os.path.exists(LOGO_PATH):
+        hdr_p.add_run().add_picture(LOGO_PATH, width=Inches(1.81))
+    if os.path.exists(CONTACT_PATH):
+        hdr_p.add_run().add_picture(CONTACT_PATH, width=Inches(1.80))
+
+    runs = hdr_p._p.findall(f"{W}r")
+    if len(runs) >= 1:
+        left_p.append(runs[0])
+    if len(runs) >= 2:
+        right_p.append(runs[1])
+
+    from docx.table import Table
+    header_table = Table(tbl_el, hdr)
+    for row in header_table.rows:
+        for cell in row.cells:
+            for para in cell.paragraphs:
+                sp(para, before=0, after=0)
+
+    # ─────────────────────────────────────────
+    # FOOTER — divider + address + website
+    # ─────────────────────────────────────────
+    ftr = section.footer
+    for p in ftr.paragraphs:
+        p.clear()
+
+    p_div = ftr.paragraphs[0]
+    sp(p_div, before=4, after=2)
+    if os.path.exists(DIVIDER_PATH):
+        p_div.add_run().add_picture(DIVIDER_PATH, width=Inches(6.375))
+
+    p_addr = ftr.add_paragraph()
+    sp(p_addr, before=2, after=0)
+    p_addr.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    ra = p_addr.add_run(
+        "Headquarters: 4633, Old Ironsides Drive, Ste 306, Santa Clara, CA 95054 (USA)"
+    )
+    ra.font.size = Pt(12); ra.font.name = "Times New Roman"; ra.font.color.rgb = DARK; ra.bold = False
+
+    p_web = ftr.add_paragraph()
+    sp(p_web, before=0, after=2)
+    p_web.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    rw = p_web.add_run("www.nsight-inc.com")
+    rw.font.size = Pt(11); rw.font.name = "Times New Roman"; rw.font.color.rgb = BLUE; rw.bold = False; rw.underline = True
+
+    p_page = ftr.add_paragraph()
+    sp(p_page, before=2, after=0)
+    p_page.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    add_page_number_field(p_page, font_size=10, font_name="Times New Roman", color=DARK)
+
+    # ─────────────────────────────────────────
+    # BODY — Name / Title
+    # ─────────────────────────────────────────
+    p_name = doc.add_paragraph()
+    p_name.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sp(p_name, before=2, after=0)
+    add_run(p_name, data.get("name", ""), bold=True, size=NAME_SZ, color=DARK)
+
+    title_val = data.get("title", "")
+    if title_val:
+        p_title = doc.add_paragraph()
+        p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        sp(p_title, before=0, after=0)
+        add_run(p_title, title_val, bold=True, size=TITLE_SZ, color=DARK)
+
+    p_rule = doc.add_paragraph()
+    sp(p_rule, before=0, after=1)
+    pPr = p_rule._p.get_or_add_pPr()
+    pBdr = OxmlElement('w:pBdr')
+    bot = OxmlElement('w:bottom')
+    bot.set(qn('w:val'),   'single')
+    bot.set(qn('w:sz'),    '6')
+    bot.set(qn('w:space'), '1')
+    bot.set(qn('w:color'), 'auto')
+    pBdr.append(bot)
+    pPr.append(pBdr)
+
+    # ─────────────────────────────────────────
+    # PROFESSIONAL SUMMARY
+    # ─────────────────────────────────────────
+    summary = data.get("summary", [])
+    if summary:
+        section_header("Professional Summary:")
+        for line in summary:
+            bullet_para(line)
+
+    # ─────────────────────────────────────────
+    # KEY POINTS
+    # ─────────────────────────────────────────
+    key_points = data.get("key_points", [])
+    if key_points:
+        section_header("Key Points:")
+        for kp in key_points:
+            bullet_para(kp)
+
+    # ─────────────────────────────────────────
+    # TECHNICAL SKILLS
+    # ─────────────────────────────────────────
+    tech_skills = data.get("technical_skills", [])
+    if tech_skills:
+        section_header("Technical Skills:")
+        generic = {"technical skills", "technical skill", "skills", "skill"}
+        for skill in tech_skills:
+            detail = skill.get("detail", "")
+            cat    = skill.get("category", "")
+            if not cat or cat.lower() in generic:
+                text = detail
+            else:
+                text = f"{cat}:  {detail}" if detail else cat
+            if text:
+                bullet_para(text)
+
+    # ─────────────────────────────────────────
+    # ACCOMPLISHMENTS
+    # ─────────────────────────────────────────
+    accomplishments = data.get("accomplishments", [])
+    if accomplishments:
+        section_header("Notable Accomplishments:")
+        for a in accomplishments:
+            bullet_para(a)
+
+
+    # ─────────────────────────────────────────
+    # CERTIFICATIONS
+    # ─────────────────────────────────────────
+    certs = data.get("certifications", [])
+    if certs:
+        section_header("Certification:")
+        for c in certs:
+            bullet_para(c)
+
+    # ─────────────────────────────────────────
+    # EDUCATION
+    # ─────────────────────────────────────────
+    education = data.get("education", [])
+    if education:
+        section_header("Education:")
+        for edu in education:
+            parts = [edu.get("institution", ""), edu.get("location", ""),
+                     edu.get("year", ""), edu.get("degree", "")]
+            text = ", ".join(p for p in parts if p)
+            if text:
+                bullet_para(text)
+
+    # ─────────────────────────────────────────
+    # CAREER TIMELINE
+    # ─────────────────────────────────────────
+    timeline = data.get("career_timeline", [])
+    if timeline:
+        section_header("Career Timeline:")
+        for c in timeline:
+            parts = [c.get("company", ""), c.get("duration", "")]
+            text = " — ".join(p for p in parts if p)
+            if text:
+                bullet_para(text)
+
+    # ─────────────────────────────────────────
+    # PROFESSIONAL EXPERIENCE
+    # ─────────────────────────────────────────
+    emp = data.get("professional_experience", [])
+    if emp:
+        section_header("Professional Experience:")
+        first = True
+        for item in emp:
+            if not first:
+                p = doc.add_paragraph()
+                sp(p, before=0, after=2)
+            first = False
+
+            for label, key in [
+                ("Company", "company"),
+                ("Location", "location"),
+                ("Role", "role"),
+                ("Duration", "duration"),
+            ]:
+                val = item.get(key, "")
+                if val:
+                    p = doc.add_paragraph()
+                    sp(p, before=0, after=0)
+                    r1 = p.add_run(f"{label}: ")
+                    r1.bold = True
+                    r1.font.size = Pt(SIZE)
+                    r1.font.name = "Calibri"
+                    r2 = p.add_run(val)
+                    r2.bold = True
+                    r2.font.size = Pt(SIZE)
+                    r2.font.name = "Calibri"
+
+            resps = item.get("responsibilities", [])
+            if resps:
+                p_lbl = doc.add_paragraph()
+                sp(p_lbl, before=4, after=0)
+                add_run(p_lbl, "Responsibilities:", bold=True, size=SIZE, color=DARK)
+                for r in resps:
+                    bullet_para(r)
+
+    # ─────────────────────────────────────────
+    # PROJECTS
+    # ─────────────────────────────────────────
+    projects = data.get("projects", [])
+    if projects:
+        section_header("Projects:")
+        first_project = True
+        for proj in projects:
+            if not first_project:
+                p = doc.add_paragraph()
+                sp(p, before=0, after=2)
+            first_project = False
+
+            for label, key in [
+                ("Duration", "duration"),
+                ("Role", "role"),
+                ("Project", "project"),
+                ("Client", "client"),
+                ("Technologies", "technologies"),
+            ]:
+                val = proj.get(key, "")
+                if val:
+                    p = doc.add_paragraph()
+                    sp(p, before=0, after=0)
+                    p.paragraph_format.line_spacing = 1
+                    r1 = p.add_run(f"{label}: ")
+                    r1.bold = True
+                    r1.font.size = Pt(SIZE)
+                    r1.font.name = "Calibri"
+                    r2 = p.add_run(val)
+                    r2.bold = True
+                    r2.font.size = Pt(SIZE)
+                    r2.font.name = "Calibri"
+
+            about = proj.get("about_client", "")
+            if about:
+                p_lbl = doc.add_paragraph()
+                sp(p_lbl, before=5, after=0)
+                add_run(p_lbl, "About Client:", bold=True, size=SIZE, color=DARK)
+                p_txt = doc.add_paragraph()
+                sp(p_txt, before=0, after=3)
+                p_txt.paragraph_format.left_indent = Pt(18)
+                add_run(p_txt, about, size=SIZE, color=DARK)
+
+            resps = proj.get("responsibilities", [])
+            if resps:
+                p_lbl = doc.add_paragraph()
+                sp(p_lbl, before=5, after=0)
+                add_run(p_lbl, "Responsibilities:", bold=True, size=SIZE, color=DARK)
+                for r in resps:
+                    bullet_para(r)
+                last = doc.paragraphs[-1]
+                sp(last, before=0, after=0)
+
+    # ── Save ──
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+
+# ════════════════════════════════════════════════════
+# DOCX → PDF
+# ════════════════════════════════════════════════════
+
+def convert_docx_to_pdf(docx_path, pdf_path):
+    """
+    Windows/macOS  → Microsoft Word via docx2pdf (needs Word installed)
+    Linux/other    → LibreOffice (soffice) fallback
+    """
+    if sys.platform.startswith("win") or sys.platform == "darwin":
+        com_ready = False
+        if sys.platform.startswith("win"):
+            import pythoncom            # pip install pywin32
+            pythoncom.CoInitialize()    # REQUIRED inside Flask request threads
+            com_ready = True
+        try:
+            from docx2pdf import convert
+            convert(docx_path, pdf_path)   # pass BOTH paths
+        finally:
+            if com_ready:
+                pythoncom.CoUninitialize()
+    else:
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        if not soffice:
+            raise RuntimeError("LibreOffice not found. Install it: sudo apt install libreoffice")
+        out_dir = os.path.dirname(pdf_path)
+        subprocess.run(
+            [soffice, "--headless", "--convert-to", "pdf", "--outdir", out_dir, docx_path],
+            check=True, timeout=120
+        )
+        produced = os.path.splitext(docx_path)[0] + ".pdf"
+        if produced != pdf_path and os.path.exists(produced):
+            os.replace(produced, pdf_path)
+
+    if not os.path.exists(pdf_path):
+        raise RuntimeError("PDF was not generated")
+
+
+
+
+# ════════════════════════════════════════════════════
+# SHARED HELPERS
+# ════════════════════════════════════════════════════
+
+def process_resume(filename, file_bytes):
+    """Returns (data, error_message, http_status)."""
+    if filename.lower().endswith(".docx"):
+        raw_text = extract_from_docx(file_bytes)
+    elif filename.lower().endswith(".pdf"):
+        raw_text = extract_from_pdf(file_bytes)
+    else:
+        return None, "Unsupported file type.", 400
+
+    if not raw_text.strip():
+        return None, "Could not extract text.", 400
+
+    structured = correct_and_structure_resume(raw_text)
+    if not structured:
+        return None, "AI parsing failed. Try again.", 500
+
+    return normalize_resume(structured), None, 200
+
+
+def build_output(resume_data, filename, file_format):
+    """Returns (bytes, mimetype, output_filename)."""
+    base_name = build_download_name(resume_data, fallback=filename.rsplit(".", 1)[0])
+    docx_buf = generate_nsight_docx(resume_data)
+
+    if file_format == "docx":
+        return (docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                base_name + "_Nsight.docx")
+
+    if file_format == "pdf":
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            docx_path = os.path.join(tmp_dir, "resume.docx")
+            pdf_path  = os.path.join(tmp_dir, "resume.pdf")
+            with open(docx_path, "wb") as f:
+                f.write(docx_buf.getvalue())
+            convert_docx_to_pdf(docx_path, pdf_path)
+            with open(pdf_path, "rb") as f:
+                pdf_bytes = f.read()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return pdf_bytes, "application/pdf", base_name + "_Nsight.pdf"
+
+    raise ValueError("Unsupported format")
+
+
+# ════════════════════════════════════════════════════
+# ROUTES
+# ════════════════════════════════════════════════════
+
+'''@app.route("/api/format-resume", methods=["POST"])
+def format_resume():
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    f = request.files["file"]
+    data, err, status = process_resume(f.filename, f.read())
+    if err:
+        return jsonify({"error": err}), status
+    return jsonify({"filename": f.filename, "data": data})'''
+
+
+
+#New updated lines @app.route("/api/format-resume", methods=["POST"])
+
+@app.route("/api/format-resume", methods=["POST"])
+def format_resume():
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    f = request.files["file"]
+    file_bytes = f.read()
+    filename = f.filename
+
+    # Archive the raw local upload into SharePoint (best-effort, doesn't block formatting)
+    try:
+        sharepoint.upload_raw_file(file_bytes, filename)
+    except Exception as e:
+        print(f"SharePoint raw-upload skipped: {e}")
+
+    data, err, status = process_resume(filename, file_bytes)
+    if err:
+        return jsonify({"error": err}), status
+
+    # Append summary row to the shared candidate database (best-effort)
+    try:
+        sharepoint.append_to_database(build_db_row(data))
+    except Exception as e:
+        print(f"SharePoint database append skipped: {e}")
+
+    return jsonify({"filename": filename, "data": data})
+
+
+@app.route("/api/download-file", methods=["POST"])
+def download_file():
+    try:
+        body = request.get_json()
+        content, mimetype, out_name = build_output(
+            body.get("data", {}), body.get("filename", "resume"), body.get("format", "docx"))
+        return send_file(io.BytesIO(content), mimetype=mimetype,
+                         as_attachment=True, download_name=out_name)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+# ── SharePoint ──
+@app.route("/api/sharepoint/files", methods=["GET"])
+def sp_files():
+    try:
+        return jsonify({"files": sharepoint.list_resumes()})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": f"SharePoint: {e}"}), 500
+
+
+'''@app.route("/api/sharepoint/format", methods=["POST"])
+def sp_format():
+    try:
+        body = request.get_json()
+        item_id, name = body["item_id"], body["name"]
+        file_bytes = sharepoint.download_file(item_id)
+        data, err, status = process_resume(name, file_bytes)
+        if err:
+            return jsonify({"error": err}), status
+        return jsonify({"filename": name, "data": data})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": f"SharePoint: {e}"}), 500'''
+
+
+# New updated line for @app.route("/api/sharepoint/format", methods=["POST"])
+
+@app.route("/api/sharepoint/format", methods=["POST"])
+def sp_format():
+    try:
+        body = request.get_json()
+        item_id, name = body["item_id"], body["name"]
+        file_bytes = sharepoint.download_file(item_id)
+        data, err, status = process_resume(name, file_bytes)
+        if err:
+            return jsonify({"error": err}), status
+
+        try:
+            sharepoint.append_to_database(build_db_row(data))
+        except Exception as e:
+            print(f"SharePoint database append skipped: {e}")
+
+        return jsonify({"filename": name, "data": data})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": f"SharePoint: {e}"}), 500
+    
+
+@app.route("/api/sharepoint/upload", methods=["POST"])
+def sp_upload():
+    try:
+        body = request.get_json()
+        content, _, out_name = build_output(
+            body.get("data", {}), body.get("filename", "resume"), body.get("format", "docx"))
+        result = sharepoint.upload_file(content, out_name)
+        return jsonify(result)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": f"SharePoint: {e}"}), 500
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok"})
+
+
+if __name__ == "__main__":
+    # use_reloader=False avoids Flask restarting mid-conversion when temp files are created
+    app.run(debug=True, port=5000, use_reloader=False)
