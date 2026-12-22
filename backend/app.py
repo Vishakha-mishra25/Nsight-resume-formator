@@ -72,9 +72,30 @@ def normalize_resume(d):
     # Optional, set by the TA team (not by the AI): used for the file name and the header practice logo
     out["region"]   = to_text(d.get("region"))
     out["practice"] = to_text(d.get("practice"))
-    out["summary"]        = to_list(d.get("summary"))
-    out["key_points"]     = to_list(d.get("key_points"))
-    out["accomplishments"] = to_list(d.get("accomplishments"))
+    summary_value = d.get("summary")
+    if summary_value in (None, "", []):
+        summary_value = next((d.get(k) for k in (
+            "professional_summary", "career_objective", "objective", "profile",
+            "professional_profile", "executive_profile", "about_me"
+        ) if d.get(k) not in (None, "", [])), [])
+    out["summary"] = to_list(summary_value)
+
+    raw_key_points = d.get("key_points") or []
+    if isinstance(raw_key_points, dict):
+        raw_key_points = [raw_key_points]
+    key_point_lines, key_point_groups = [], []
+    for item in raw_key_points if isinstance(raw_key_points, (list, tuple)) else []:
+        if isinstance(item, dict) and ("heading" in item or "items" in item):
+            heading_text = to_text(item.get("heading"))
+            group_items = to_list(item.get("items"))
+            if heading_text or group_items:
+                key_point_groups.append({"heading": heading_text, "items": group_items})
+        elif to_text(item):
+            key_point_lines.append(to_text(item))
+    out["key_points"] = key_point_lines
+    out["accomplishments"] = to_list(
+        d.get("accomplishments") or d.get("awards") or d.get("achievements") or d.get("recognition")
+    )
 
     career = []
     for c in d.get("career_timeline") or []:
@@ -88,10 +109,24 @@ def normalize_resume(d):
         elif to_text(c):
             career.append({"company": to_text(c), "duration": ""})
     out["career_timeline"] = career
-    out["certifications"] = to_list(d.get("certifications"))
+    out["certifications"] = to_list(
+        d.get("certifications") or d.get("certification") or
+        d.get("training") or d.get("courses") or d.get("professional_development")
+    )
 
     skills = []
-    for s in d.get("technical_skills") or []:
+    raw_technical = (
+        d.get("technical_skills") or d.get("core_competencies") or
+        d.get("domain_expertise") or d.get("areas_of_expertise") or
+        d.get("skills") or []
+    )
+    if isinstance(raw_technical, dict):
+        raw_technical = [{"category": k, "detail": v} for k, v in raw_technical.items()]
+    elif isinstance(raw_technical, str):
+        raw_technical = to_list(raw_technical)
+    elif not isinstance(raw_technical, (list, tuple)):
+        raw_technical = [raw_technical]
+    for s in raw_technical:
         if isinstance(s, dict):
             skills.append({"category": to_text(s.get("category")), "detail": to_text(s.get("detail"))})
         else:
@@ -100,7 +135,12 @@ def normalize_resume(d):
     
     # Key Skills: an ordered list of {"heading", "items"} groups, keeping EVERY heading found in the
     # candidate's resume (no predefined heading list). A legacy {heading: [items]} dict is also accepted.
-    key_skills = d.get("key_skills") or []
+    key_skills = (
+        d.get("key_skills") or d.get("competencies") or
+        d.get("areas_of_expertise_groups") or []
+    )
+    key_skills = list(key_skills) if isinstance(key_skills, (list, tuple)) else key_skills
+    key_skills = key_point_groups + (key_skills if isinstance(key_skills, list) else [])
     if isinstance(key_skills, dict):
         key_skills = [{"heading": k, "items": v} for k, v in key_skills.items()]
     groups = []
@@ -114,7 +154,8 @@ def normalize_resume(d):
 
 
     edu = []
-    for e in d.get("education") or []:
+    raw_education = d.get("education") or d.get("academic_qualifications") or d.get("academic_background") or []
+    for e in raw_education:
         if isinstance(e, dict):
             edu.append({k: to_text(e.get(k)) for k in ["institution", "location", "year", "degree"]})
         else:
@@ -443,51 +484,47 @@ def extract_from_pdf(file_bytes):
 # AI — SOURCE-LOCKED CLASSIFICATION, FULL CONTENT PRESERVED
 # ════════════════════════════════════════════════════
 
-SYSTEM_PROMPT = """You are a strict resume content classifier for the official Nsight resume template.
-This is NOT a resume-writing, rewriting, summarising, or enhancement task.
+SYSTEM_PROMPT = """You are a strict source-preserving resume formatter and section classifier for the official Nsight resume template.
+Your task is ONLY to classify and format the candidate's existing content into the Nsight section structure.
+You are NOT a resume writer. Never create, rewrite, summarize, polish, correct, expand, shorten, or infer candidate content.
 
-ABSOLUTE SOURCE-LOCK RULES:
-1. The supplied resume text is the only source of truth.
-2. Copy every value verbatim from the source. Do not paraphrase, grammar-correct, polish, shorten, expand, infer, or invent anything.
-3. Do not create responsibilities, achievements, skills, dates, employers, clients, projects, titles, locations, qualifications, or certifications.
-4. Do not move content between unrelated employers or projects.
-5. Do not turn a company, designation, date, technology list, or career-summary row into a responsibility bullet.
-6. Every row of a Career Summary / Career Timeline / Employment History table is a separate employment record. Map Position -> role, Company -> company, Duration -> duration, Technology -> technologies. Keep each row separate. Never attach those row values to the current role's responsibilities.
-7. Text under a Responsibilities heading belongs only to the immediately associated experience/project entry, until the next clear employer/project/role boundary.
-8. Keep every responsibility as its own original bullet. Do not combine bullets.
-9. If a relationship is unclear, leave the relevant field empty rather than guessing. Do not place uncertain text under another employer.
-10. Table markers such as [TABLE ROW] and || are structural separators, not candidate content.
-11. Complex resumes may use multiple columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each table cell/column and text-box block as a distinct source region; do not merge unrelated columns or repeat content.
-12. Preserve all meaningful source sections, including accomplishments, training, projects, and education. If a section cannot be mapped confidently, retain its exact text in the closest appropriate existing JSON field rather than dropping it.
-13. Do not duplicate the same sentence across summary, key_points, accomplishments, technical_skills, or experience.
-11. Complex resumes may use multiple columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each table cell/column and text-box block as a distinct source region; do not merge unrelated columns or repeat content.
-12. Preserve all meaningful source sections, including accomplishments, training, projects, and education. If a section cannot be mapped confidently, retain its exact text in the closest appropriate existing JSON field rather than dropping it.
-13. Do not duplicate the same sentence across summary, key_points, accomplishments, technical_skills, or experience.
+NON-NEGOTIABLE SOURCE RULES:
+1. Every candidate-facing value must be copied from the source resume verbatim, apart from trimming surrounding whitespace.
+2. Preserve every meaningful source sentence, bullet, list item, date, employer, designation, project, client, technology, qualification, certification, award, and training. Do not omit content merely because its original heading differs from the Nsight heading.
+3. Never invent a heading's contents, responsibilities, employer, company, job title, date, skill, certification, award, project, or achievement.
+4. If a value or section is not present in the source, return an empty string/list for it. The Nsight template's existence is NOT permission to create content.
+5. Map an existing source section to the closest matching Nsight section by meaning, while preserving its original wording:
+   - Career Objective, Objective, Profile, Professional Profile, Executive Profile, About Me, or Summary -> summary (Professional Summary in the output).
+   - Core Competencies, Key Skills, Competencies, Domain Expertise, Areas of Expertise, Skill Set, Technical Skills, Technologies, Tools, or similar existing skills sections -> technical_skills and/or key_skills (Technical Skills in the output). Preserve every source item exactly, including business/leadership competencies if that is what the source calls them. Do not relabel or rewrite the items themselves.
+   - Certifications, Certification, Training, Courses, Professional Development, or equivalent existing training/certification sections -> certifications (Professional Certifications in the output).
+   - Employment History, Work Experience, Professional Experience, Career History, or Executive Career -> professional_experience / career_timeline.
+   - Academic Background, Academic Qualifications, Education, or equivalent -> education.
+   - Awards, Achievements, or Recognition -> accomplishments.
+6. Section-name mapping is allowed; changing candidate content is not. Do not copy a source heading as candidate content unless it is itself meaningful source content.
+7. Keep every responsibility as its own original bullet. Do not combine bullets or split a sentence into newly worded fragments.
+8. Every row of a Career Summary / Career Timeline / Employment History table is a separate employment record. Map Position/Designation -> role, Company/Employer -> company, Duration -> duration, Technology -> technologies. Never map a designation into company or vice versa.
+9. Do not move content between unrelated employers or projects. Text under a Responsibilities heading belongs only to its immediately associated role/project until the next clear boundary.
+10. Complex resumes may use columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each source region separately. Do not merge unrelated columns or repeat content.
+11. If a relationship is unclear, leave that field empty rather than guessing. Preserve the source text in the closest safe section when possible.
+12. Do not duplicate the same sentence across sections.
+13. Never output explanatory placeholder text such as "Not mentioned", "N/A", "No certifications", or generic descriptions.
 
-OUTPUT STRUCTURE:
+OUTPUT:
 Return only valid JSON with these keys:
 name, title, email, phone, location, summary, technical_skills, certifications, education, professional_experience, projects, career_timeline, key_points, accomplishments, key_skills.
 
-All strings and list items must be exact verbatim source text (apart from trimming surrounding whitespace). Use empty strings/lists when absent. Do not create generic text.
-
+All candidate content must be exact source wording. Use empty strings/lists when absent.
 professional_experience items: company, location, role, duration, responsibilities.
 projects items: company, location, role, duration, project, client, technologies, about_client, responsibilities.
-TECHNICAL SKILLS VS KEY SKILLS — STRICT SEPARATION:
-- technical_skills contains ONLY actual technologies, software, platforms, tools, systems, programming languages, databases, frameworks, and technical SAP modules/products explicitly named in the source.
-- Never put business development, pre-sales, RFI/RFP management, PoC lifecycle, customer/vendor relationship management, MSAs, project/program management, scope/schedule/budget/resource management, risk/governance, stakeholder coordination, testing/UAT/cutover, industry sectors, leadership, communication, competencies, soft skills, or awards under technical_skills.
-- key_skills contains those business, project-management, industry-sector, competency, leadership, and other non-technical capability items. Preserve source subheadings such as "Business development", "Project/ Program Manag.", "Industry sectors", and "Competencies" as key_skills group headings.
-- If a source section is labelled "Key Skills", classify its contents as key_skills even if individual lines mention SAP or project delivery. Do not merge Key Skills into Technical Skills.
-- Keep every source item once only. Do not duplicate a Key Skills item under Technical Skills.
-technical_skills: [{"category": exact source heading or "", "detail": exact source technology/tool/platform text}].
-key_skills: [{"heading": exact source heading, "items": [exact source items]}].
+technical_skills: [{"category": exact source heading or "", "detail": exact source item}].
+key_skills: [{"heading": exact source subsection heading, "items": [exact source items]}].
 education: [{"institution": exact source text, "location": exact source text, "year": exact source text, "degree": exact source text}].
-career_timeline: [{"company": exact source text, "duration": exact source text}].
+career_timeline: [{"company": exact source employer, "role": exact source designation, "duration": exact source duration, "technologies": exact source technology text}].
 summary, key_points, accomplishments, certifications: arrays of exact source lines.
-- If the source has separate Objective and Profile sections, put their exact text in summary as separate items, in that order. Do not merge them.
-- Do not add content from Key Skills, Accomplishments, Training, or Career Summary to summary.
-- Do not duplicate employment-history rows as project responsibilities. Projects must be separate project records nested/associated with the correct employer and role.
-- If a project is explicitly named, create a project record even if no client is stated. Include client only when explicitly present. Do not invent a client.
 
+If Objective and Profile are separate source sections, preserve their exact text as separate summary items in source order.
+If the source has Core Competencies or Domain Expertise, preserve those exact items under the Technical Skills output section; do not invent actual software/tool skills from them.
+If a source section has no content, leave its corresponding output field empty.
 Do not include Markdown fences or explanations. Return JSON only."""
 
 
@@ -582,47 +619,74 @@ def separate_nontechnical_skills(data):
 
 
 def validate_ai_content_against_source(data, source_text):
-    """Verify extracted facts against the source while allowing lists to be joined for display."""
+    """Remove unsupported AI-created values while preserving every source-backed value."""
     source = _source_norm(source_text)
-    problems = []
+    removed = []
 
-    def is_supported(value, field_name=None):
+    def supported(value, field_name=None):
         candidate = _source_norm(value)
-        if not candidate:
+        if not candidate or candidate in source:
             return True
-        if candidate in source:
-            return True
-
-        # AI often joins individually sourced technologies with commas/semicolons into one
-        # display string. Verify each original item independently instead of requiring the
-        # entire joined list to appear as one contiguous sentence in the DOCX extraction.
         if field_name == "technologies":
             parts = [part.strip() for part in re.split(r"[,;|\n]+", value) if part.strip()]
             if len(parts) > 1:
-                unsupported = [part for part in parts if _source_norm(part) not in source]
-                return not unsupported
+                return all(_source_norm(part) in source for part in parts)
         return False
 
-    def walk(value, path="data", field_name=None):
+    def clean(value, path="data", field_name=None):
         if isinstance(value, dict):
+            result = {}
             for key, child in value.items():
-                # These are user-selected metadata, not AI-extracted candidate content.
                 if key in {"region", "practice"}:
+                    result[key] = child
                     continue
-                walk(child, f"{path}.{key}", key)
-        elif isinstance(value, (list, tuple)):
-            for i, child in enumerate(value):
-                walk(child, f"{path}[{i}]", field_name)
-        elif isinstance(value, str) and value.strip():
-            if not is_supported(value, field_name):
-                problems.append((path, value[:180]))
+                result[key] = clean(child, f"{path}.{key}", key)
+            # Drop a malformed employment/project record when every candidate-facing
+            # field was unsupported. Keep the root object and partially valid records.
+            if path != "data" and all(v in (None, "", [], {}) for v in result.values()):
+                return {}
+            return result
+        if isinstance(value, list):
+            result = []
+            for index, child in enumerate(value):
+                cleaned = clean(child, f"{path}[{index}]", field_name)
+                if cleaned not in (None, "", [], {}):
+                    result.append(cleaned)
+            return result
+        if isinstance(value, str) and value.strip() and not supported(value, field_name):
+            removed.append((path, value[:120]))
+            return ""
+        return value
 
-    walk(data)
-    if problems:
-        preview = "; ".join(f"{path}: {text!r}" for path, text in problems[:8])
-        raise ValueError("AI returned content that cannot be verified in the original resume. No output was generated. Review: " + preview)
+    cleaned = clean(data)
+    # A frequent extraction error is placing a designation in the employer/company slot.
+    # Do not retain that as an employer. If the role slot is empty, preserve it as the role;
+    # otherwise skip only the mismapped company value.
+    role_like_company_values = {
+        "software engineer", "senior software engineer", "software developer",
+        "senior software developer", "technology lead", "technical lead",
+        "project manager", "program manager", "business analyst", "data analyst",
+        "data engineer", "solution architect", "technical architect", "consultant",
+        "senior consultant", "sap consultant", "sap architect", "delivery manager",
+        "engineering manager", "team lead", "developer"
+    }
+    for collection_name in ("career_timeline", "professional_experience", "projects"):
+        records = cleaned.get(collection_name, []) if isinstance(cleaned, dict) else []
+        for record in records if isinstance(records, list) else []:
+            if not isinstance(record, dict):
+                continue
+            company_key = _source_norm(record.get("company", ""))
+            if company_key in role_like_company_values:
+                if not record.get("role"):
+                    record["role"] = record.get("company", "")
+                record["company"] = ""
+    if isinstance(data, dict):
+        data.clear()
+        data.update(cleaned)
+    if removed:
+        preview = "; ".join(f"{path}: {value!r}" for path, value in removed[:10])
+        print(f"[SOURCE LOCK] Skipped {len(removed)} unsupported AI value(s): {preview}")
     return True
-
 
 
 def restore_source_wording(data, source_text):
@@ -1016,15 +1080,29 @@ def generate_nsight_docx(data, practice=None):
                     if g.get("heading") or g.get("items")]
     if skill_groups:
         heading("Technical Skills:")
+        rendered_skill_items = set()
         for group in skill_groups:
             group_heading = to_text(group.get("heading"))
             if group_heading:
                 p_group = new_para(keep_next=True)
                 run(p_group, group_heading, bold=True)
             for item in group.get("items") or []:
-                if to_text(item):
-                    bullet(to_text(item), justify=False)
+                item_text = to_text(item)
+                if item_text:
+                    bullet(item_text, justify=False)
+                    rendered_skill_items.add(_source_norm(item_text))
             blank()
+        # Some resumes contain both a categorized Core Competencies/Key Skills section
+        # and a separate Technical Skills section. Keep both; never let one suppress the other.
+        for skill in data.get("technical_skills", []) or []:
+            detail, cat = to_text(skill.get("detail")), to_text(skill.get("category"))
+            if not detail or _source_norm(detail) in rendered_skill_items:
+                continue
+            if cat and cat.casefold() not in {"technical skills", "technical skill", "skills", "skill"}:
+                p_skill = new_para(keep_next=True)
+                run(p_skill, cat, bold=True)
+            bullet(detail, justify=False)
+            rendered_skill_items.add(_source_norm(detail))
     elif data.get("technical_skills"):
         generic = {"technical skills", "technical skill", "skills", "skill"}
         heading("Technical Skills:")
@@ -1651,7 +1729,6 @@ def process_resume(filename, file_bytes):
         if not structured:
             return None, "AI parsing failed. Try again.", 500
         normalized = normalize_resume(structured)
-        normalized = separate_nontechnical_skills(normalized)
         normalized = restore_source_wording(normalized, raw_text)
         validate_ai_content_against_source(normalized, raw_text)
         return normalized, None, 200
