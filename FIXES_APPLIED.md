@@ -21,3 +21,21 @@ This update preserves the existing React frontend, Flask API routes, SharePoint 
 
 ## Security
 - Local `.env` files, virtual environments, Git internals, node_modules, and build artifacts are excluded from this package. Configure secrets through local environment variables or Render Environment settings.
+
+
+## Phase 2 — visual-layout extraction (no Docker / no Tesseract)
+
+- Added `backend/visual_extraction.py` to inspect embedded DOCX images and visually complex PDF pages using the already-configured OpenAI API.
+- Extracts text from DOCX chart/SmartArt XML where available.
+- Vision transcription explicitly preserves separate career-timeline segments and refuses to guess company/role/date relationships when alignment is unclear.
+- Visual evidence is appended to the source text before AI classification, so the existing source-lock and generated-DOCX integrity validation still apply.
+- A resume containing visual assets is rejected with a clear error if visual inspection cannot run; visual content is not silently skipped.
+- The timeline renderer now retains partially mapped timeline rows instead of dropping a row solely because its company field is empty.
+- No Docker, Tesseract binary, `apt-get`, frontend redesign, API route changes, SharePoint changes, or template changes are required.
+- Render Build Command remains `pip install -r requirements.txt`.
+
+## Phase 2 verification
+
+- `app.py` and `visual_extraction.py`: Python syntax compilation passed.
+- `backend/tests/test_visual_extraction.py`: 4/4 synthetic tests passed (embedded DOCX image, vector PDF page, plain DOCX with no visual assets, and explicit failure when visual inspection is unavailable).
+- Full Flask/API integration and live OpenAI vision calls were not run in this environment; they require the project's runtime dependencies and configured API credentials.

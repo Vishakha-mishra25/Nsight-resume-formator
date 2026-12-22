@@ -10,6 +10,7 @@ except ImportError:
     pass
 import os, io, sys, shutil, subprocess, tempfile, json, traceback, difflib
 import sharepoint
+from visual_extraction import extract_visual_context, VisualExtractionError
 
 app = Flask(__name__)
 CORS(app)
@@ -502,9 +503,9 @@ NON-NEGOTIABLE SOURCE RULES:
    - Awards, Achievements, or Recognition -> accomplishments.
 6. Section-name mapping is allowed; changing candidate content is not. Do not copy a source heading as candidate content unless it is itself meaningful source content.
 7. Keep every responsibility as its own original bullet. Do not combine bullets or split a sentence into newly worded fragments.
-8. Every row of a Career Summary / Career Timeline / Employment History table is a separate employment record. Map Position/Designation -> role, Company/Employer -> company, Duration -> duration, Technology -> technologies. Never map a designation into company or vice versa.
+8. Every row/segment of a Career Summary / Career Timeline / Employment History table or graphic is a separate employment record. Map Position/Designation -> role, Company/Employer -> company, Duration -> duration, Technology -> technologies. Never map a designation into company or vice versa. Do not combine multiple employers, roles, or date ranges into one record. If visual alignment is uncertain, keep the text in an unassigned source-backed field or leave the relationship blank; never guess.
 9. Do not move content between unrelated employers or projects. Text under a Responsibilities heading belongs only to its immediately associated role/project until the next clear boundary.
-10. Complex resumes may use columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each source region separately. Do not merge unrelated columns or repeat content.
+10. Complex resumes may use columns, nested tables, sidebars, headers, footers, text boxes, icons, images, charts, SmartArt, infographics, and graphical career timelines. Visual transcriptions are marked [VISUAL ...]. Treat each source region separately. Preserve row/column grouping and the spatially aligned company, role, date, and technology fields. Do not merge unrelated columns or repeat content.
 11. If a relationship is unclear, leave that field empty rather than guessing. Preserve the source text in the closest safe section when possible.
 12. Do not duplicate the same sentence across sections.
 13. Never output explanatory placeholder text such as "Not mentioned", "N/A", "No certifications", or generic descriptions.
@@ -1133,7 +1134,12 @@ def generate_nsight_docx(data, practice=None):
     # CAREER TIMELINE — bullet format, immediately before Professional Experience.
     # The original source may store this information in a table; output is deliberately non-tabular.
     # ─────────────────────────────────────────
-    timeline = [c for c in data.get("career_timeline", []) if c.get("company")]
+    # Keep partially mapped timeline rows visible. Missing relationships must not cause
+    # the entire source row (e.g. its date or designation) to disappear.
+    timeline = [
+        c for c in data.get("career_timeline", [])
+        if any(to_text(c.get(field)) for field in ("company", "duration", "role", "technologies"))
+    ]
     timeline = sort_reverse_chronological(timeline)
 
     # Avoid printing the same employer/tenure twice when a detailed Professional
@@ -1694,7 +1700,7 @@ def parse_structured_nsight_docx(file_bytes):
     }
 
 def process_resume(filename, file_bytes):
-    """Returns (data, error_message, http_status). Prefer source-structure parsing for structured DOCX."""
+    """Extract source text and visual evidence, then classify without rewriting candidate content."""
     filename_lower = filename.lower()
     if filename_lower.endswith(".doc"):
         try:
@@ -1704,27 +1710,42 @@ def process_resume(filename, file_bytes):
         except Exception as e:
             print(f"[DOC CONVERSION ERROR] {e}")
             traceback.print_exc()
-            return None, "Could not convert DOC file. Please ensure Microsoft Word is installed.", 400
+            return None, "Could not convert DOC file. Please upload DOCX or PDF, or convert the DOC file to DOCX first.", 400
 
-    if filename_lower.endswith(".docx"):
-        try:
-            parsed = parse_structured_nsight_docx(file_bytes)
-            if parsed is not None:
-                print("[PARSER] Structured DOCX layout detected; using source-table mapping (AI bypassed).")
-                return normalize_resume(parsed), None, 200
-        except Exception as e:
-            print(f"[STRUCTURED DOCX PARSER] {e}")
-            traceback.print_exc()
-            return None, "Could not safely map the source resume tables. No output was generated; please review the original document structure.", 422
-        raw_text = extract_from_docx(file_bytes)
-    elif filename_lower.endswith(".pdf"):
-        raw_text = extract_from_pdf(file_bytes)
-    else:
-        return None, "Unsupported file type.", 400
+    if filename_lower not in (".docx", ".pdf") and not filename_lower.endswith((".docx", ".pdf")):
+        return None, "Unsupported file type. Please upload DOCX or PDF.", 400
 
-    if not raw_text.strip():
-        return None, "Could not extract text.", 400
     try:
+        if filename_lower.endswith(".docx"):
+            raw_text = extract_from_docx(file_bytes)
+        else:
+            raw_text = extract_from_pdf(file_bytes)
+
+        # Inspect embedded images, charts, SmartArt and visually complex PDF pages. This is
+        # independent of Tesseract and works in Render's native Python runtime through the
+        # already-configured OpenAI API. Do not silently omit visual source content on failure.
+        visual_text = extract_visual_context(filename, file_bytes, client)
+        if visual_text:
+            raw_text = (raw_text + "\\n\\n" if raw_text.strip() else "") + visual_text
+            print(f"[VISUAL EXTRACTION] Added {len(visual_text)} characters of visual source evidence.")
+
+        if not raw_text.strip():
+            return None, "Could not extract readable text from this resume.", 400
+
+        # Keep the deterministic parser for its known table layout only when there is no
+        # additional visual content. For mixed/graphic layouts, the AI sees both text and
+        # visual transcription so the timeline/column associations are not discarded.
+        if filename_lower.endswith(".docx") and not visual_text:
+            try:
+                parsed = parse_structured_nsight_docx(file_bytes)
+                if parsed is not None:
+                    print("[PARSER] Structured DOCX layout detected; using source-table mapping (AI bypassed).")
+                    return normalize_resume(parsed), None, 200
+            except Exception as e:
+                print(f"[STRUCTURED DOCX PARSER] {e}")
+                traceback.print_exc()
+                return None, "Could not safely map the source resume tables. No output was generated; please review the original document structure.", 422
+
         structured = correct_and_structure_resume(raw_text)
         if not structured:
             return None, "AI parsing failed. Try again.", 500
@@ -1732,6 +1753,13 @@ def process_resume(filename, file_bytes):
         normalized = restore_source_wording(normalized, raw_text)
         validate_ai_content_against_source(normalized, raw_text)
         return normalized, None, 200
+    except VisualExtractionError as e:
+        print(f"[VISUAL EXTRACTION ERROR] {e}")
+        return None, (
+            "This resume contains images or visual layouts that could not be inspected. "
+            "No content was omitted intentionally. Please retry or provide a text-readable PDF/DOCX. "
+            f"Details: {e}"
+        ), 422
     except ValueError as e:
         print(f"[CONTENT VALIDATION] {e}")
         return None, str(e), 422
