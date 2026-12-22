@@ -14,3 +14,8 @@ build/
 
 # System
 .DS_Store
+
+# Backend secrets and local environments
+backend/.env
+backend/venv/
+backend/.venv/

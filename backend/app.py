@@ -206,54 +206,107 @@ def iter_unique_cells(table):
 
 
 def extract_from_docx(file_bytes, skip_cells=None):
-    """Extract DOCX paragraphs and tables in their actual document order.
+    """Extract DOCX paragraphs, nested tables, headers, footers and text boxes.
 
-    Table rows/cells are explicitly delimited so the AI can distinguish a career-summary
-    table (Position | Company | Duration | Technology) from responsibility bullets.
-    Merged cells are emitted once. Text is not rewritten.
+    The extractor preserves document order and marks table boundaries so the
+    classifier can distinguish parallel columns and employment records.
     """
     from docx import Document
     from docx.table import Table
     from docx.text.paragraph import Paragraph
+
     skip_cells = skip_cells or set()
     doc = Document(io.BytesIO(file_bytes))
-    lines = []
+    output = []
+    table_counter = {"value": 0}
 
-    def emit_table(table, table_index):
-        lines.append(f"[TABLE {table_index} START]")
-        for ri, row in enumerate(table.rows):
+    def paragraph_text(paragraph):
+        value = paragraph.text.strip()
+        if value:
+            output.append(value)
+
+        # python-docx does not expose text-box paragraphs through Paragraph.text.
+        # Read them from the underlying WordprocessingML without altering content.
+        try:
+            text_box_paragraphs = paragraph._p.xpath(".//w:txbxContent//w:p")
+        except Exception:
+            text_box_paragraphs = []
+        for textbox_para in text_box_paragraphs:
+            pieces = textbox_para.xpath(".//w:t/text()")
+            textbox_text = "".join(pieces).strip()
+            if textbox_text:
+                output.append("[TEXT BOX] " + textbox_text)
+
+    def emit_table(table, label="TABLE", depth=0):
+        table_index = table_counter["value"]
+        table_counter["value"] += 1
+        output.append(f"[{label} {table_index} START]")
+        for row_index, row in enumerate(table.rows):
             cells, seen = [], set()
-            for ci, cell in enumerate(row.cells):
-                if cell._tc in seen or (table_index, ri, ci) in skip_cells:
+            for col_index, cell in enumerate(row.cells):
+                identity = cell._tc
+                if identity in seen or (table_index, row_index, col_index) in skip_cells:
                     continue
-                seen.add(cell._tc)
-                value = "\n".join(x.strip() for x in cell.text.splitlines() if x.strip())
-                cells.append(value)
-            if any(cells):
-                lines.append("[TABLE ROW] " + " || ".join(cells))
-        lines.append(f"[TABLE {table_index} END]")
+                seen.add(identity)
 
-    # Header/footer text can contain candidate contact details; retain it as a separate source area.
-    for si, section in enumerate(doc.sections):
+                cell_parts = []
+                for child in cell._tc.iterchildren():
+                    if child.tag.endswith("}p"):
+                        para = Paragraph(child, cell)
+                        if para.text.strip():
+                            cell_parts.append(para.text.strip())
+                        # Include text-box content inside table cells.
+                        try:
+                            for textbox_para in child.xpath(".//w:txbxContent//w:p"):
+                                text = "".join(textbox_para.xpath(".//w:t/text()")).strip()
+                                if text:
+                                    cell_parts.append("[TEXT BOX] " + text)
+                        except Exception:
+                            pass
+                    elif child.tag.endswith("}tbl"):
+                        nested = Table(child, cell)
+                        nested_text = []
+                        # Serialize nested table content recursively into a temporary
+                        # buffer while retaining its explicit structure.
+                        before = len(output)
+                        emit_table(nested, label="NESTED TABLE", depth=depth + 1)
+                        nested_text.extend(output[before:])
+                        del output[before:]
+                        if nested_text:
+                            cell_parts.extend(nested_text)
+                cell_value = "\\n".join(cell_parts).strip()
+                if cell_value:
+                    cells.append(cell_value)
+            if cells:
+                output.append("[TABLE ROW] " + " || ".join(cells))
+        output.append(f"[{label} {table_index} END]")
+
+    # Include header/footer content because candidate contact details often live there.
+    for section_index, section in enumerate(doc.sections, 1):
         for area_name, area in (("HEADER", section.header), ("FOOTER", section.footer)):
-            area_text = [p.text.strip() for p in area.paragraphs if p.text.strip()]
-            if area_text:
-                lines.append(f"[{area_name} SECTION {si + 1}]")
-                lines.extend(area_text)
+            area_has_content = False
+            for paragraph in area.paragraphs:
+                if paragraph.text.strip():
+                    if not area_has_content:
+                        output.append(f"[{area_name} SECTION {section_index}]")
+                        area_has_content = True
+                    paragraph_text(paragraph)
+            for table in area.tables:
+                if not area_has_content:
+                    output.append(f"[{area_name} SECTION {section_index}]")
+                    area_has_content = True
+                emit_table(table, label=f"{area_name} TABLE")
 
-    table_index = 0
+    # Body blocks in their original order, including nested table content.
     body = doc.element.body
     for child in body.iterchildren():
-        if child.tag.endswith('}p'):
-            para = Paragraph(child, doc)
-            value = para.text.strip()
-            if value:
-                lines.append(value)
-        elif child.tag.endswith('}tbl'):
-            table = Table(child, doc)
-            emit_table(table, table_index)
-            table_index += 1
-    return "\n".join(lines)
+        if child.tag.endswith("}p"):
+            paragraph_text(Paragraph(child, doc))
+        elif child.tag.endswith("}tbl"):
+            emit_table(Table(child, doc))
+
+    return "\\n".join(output)
+
 
 
 KEY_SKILLS_LABELS = {"key skills", "key skill"}
@@ -404,6 +457,12 @@ ABSOLUTE SOURCE-LOCK RULES:
 8. Keep every responsibility as its own original bullet. Do not combine bullets.
 9. If a relationship is unclear, leave the relevant field empty rather than guessing. Do not place uncertain text under another employer.
 10. Table markers such as [TABLE ROW] and || are structural separators, not candidate content.
+11. Complex resumes may use multiple columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each table cell/column and text-box block as a distinct source region; do not merge unrelated columns or repeat content.
+12. Preserve all meaningful source sections, including accomplishments, training, projects, and education. If a section cannot be mapped confidently, retain its exact text in the closest appropriate existing JSON field rather than dropping it.
+13. Do not duplicate the same sentence across summary, key_points, accomplishments, technical_skills, or experience.
+11. Complex resumes may use multiple columns, nested tables, sidebars, headers, footers, text boxes, icons, and visual groupings. Treat each table cell/column and text-box block as a distinct source region; do not merge unrelated columns or repeat content.
+12. Preserve all meaningful source sections, including accomplishments, training, projects, and education. If a section cannot be mapped confidently, retain its exact text in the closest appropriate existing JSON field rather than dropping it.
+13. Do not duplicate the same sentence across summary, key_points, accomplishments, technical_skills, or experience.
 
 OUTPUT STRUCTURE:
 Return only valid JSON with these keys:
@@ -468,7 +527,7 @@ def separate_nontechnical_skills(data):
     groups = list(data.get("key_skills") or [])
     active_group = None
     seen_items = {
-        re.sub(r"\\s+", " ", str(item).casefold()).strip()
+        re.sub(r"\s+", " ", str(item).casefold()).strip()
         for group in groups for item in (group.get("items") or [])
     }
 
@@ -476,7 +535,7 @@ def separate_nontechnical_skills(data):
         nonlocal active_group
         if not item:
             return
-        item_key = re.sub(r"\\s+", " ", item.casefold()).strip()
+        item_key = re.sub(r"\s+", " ", item.casefold()).strip()
         if item_key in seen_items:
             return
         if active_group != group_name:
@@ -568,54 +627,65 @@ def validate_ai_content_against_source(data, source_text):
 
 def restore_source_wording(data, source_text):
     """
-    Restore the closest original source wording when the model
-    lightly rewrites a responsibility. Weak matches remain untouched.
+    Restore a responsibility to its closest verbatim source line only when
+    similarity is very high. Candidate comparisons are shortlisted by token
+    overlap first so large/complex resumes do not cause quadratic timeouts.
     """
-
     source_lines = [
-        line.strip(" \t•-*")
+        line.strip(" \\t•-*")
         for line in str(source_text or "").splitlines()
         if len(_source_norm(line).split()) >= 8
     ]
-
     source_lines = list(dict.fromkeys(source_lines))
 
-    # Normalize source lines once to reduce repeated processing.
-    normalized_sources = [
-        (line, _source_norm(line))
-        for line in source_lines
-    ]
+    # Cache normalized strings and token sets once per request.
+    normalized_sources = []
+    for line in source_lines:
+        normalized = _source_norm(line)
+        tokens = set(normalized.split())
+        if normalized and tokens:
+            normalized_sources.append((line, normalized, tokens))
 
     def closest_source(value):
         candidate = _source_norm(value)
-
         if not candidate:
             return None, 0.0
 
-        best_line, best_score = None, 0.0
+        candidate_tokens = set(candidate.split())
+        if not candidate_tokens:
+            return None, 0.0
 
-        for line, normalized_line in normalized_sources:
-
-            # Skip substantially different lengths.
-            if abs(len(normalized_line) - len(candidate)) > max(
-                45, int(len(candidate) * 0.45)
-            ):
+        # Similar wording must share meaningful tokens. Rank candidates by
+        # overlap and length, then run the expensive ratio on a small shortlist.
+        ranked = []
+        for line, normalized_line, source_tokens in normalized_sources:
+            shared = len(candidate_tokens & source_tokens)
+            if not shared:
                 continue
+            union = len(candidate_tokens | source_tokens)
+            jaccard = shared / union if union else 0.0
+            length_delta = abs(len(normalized_line) - len(candidate))
+            max_delta = max(45, int(len(candidate) * 0.45))
+            if length_delta > max_delta:
+                continue
+            ranked.append((jaccard, -length_delta, line, normalized_line))
 
-            matcher = difflib.SequenceMatcher(
-                None, candidate, normalized_line
-            )
+        if not ranked:
+            return None, 0.0
 
+        ranked.sort(reverse=True)
+        best_line, best_score = None, 0.0
+        for _, _, line, normalized_line in ranked[:20]:
+            matcher = difflib.SequenceMatcher(None, candidate, normalized_line)
             if matcher.real_quick_ratio() < best_score:
                 continue
-
             if matcher.quick_ratio() < best_score:
                 continue
-
             score = matcher.ratio()
-
             if score > best_score:
                 best_line, best_score = line, score
+                if best_score >= 0.999:
+                    break
 
         return best_line, best_score
 
@@ -624,22 +694,17 @@ def restore_source_wording(data, source_text):
             for child_key, child in value.items():
                 value[child_key] = walk(child, child_key)
             return value
-
         if isinstance(value, list):
             return [walk(item, key) for item in value]
-
         if key == "responsibilities" and isinstance(value, str):
             source_line, score = closest_source(value)
-
             if source_line and score >= 0.90:
                 if _source_norm(value) != _source_norm(source_line):
                     print(
-                        f"[SOURCE WORDING RESTORED] "
-                        f"responsibility matched source "
+                        f"[SOURCE WORDING RESTORED] responsibility matched source "
                         f"(similarity={score:.3f})"
                     )
                 return source_line
-
         return value
 
     return walk(data)
@@ -661,7 +726,7 @@ def correct_and_structure_resume(raw_text):
                 {
                     "role": "user",
                     "content": ("Classify the following resume content into the requested JSON structure. "
-                               "Copy content verbatim. Preserve table row boundaries and keep every employment row separate. "
+                               "Copy content verbatim. Preserve table row boundaries, nested-table boundaries, column order, header/footer content and text-box content. Keep every employment row separate. Do not merge sidebars or parallel columns, and do not duplicate repeated header/footer text. "
                                "Never create or rewrite content. Return ONLY JSON.\n\nSOURCE RESUME:\n" + raw_text)
                 }
             ],
@@ -980,11 +1045,45 @@ def generate_nsight_docx(data, practice=None):
         for c in data["certifications"]:
             bullet(c)
 
+    # Preserve explicitly extracted accomplishments instead of silently dropping them.
+    if data.get("accomplishments"):
+        heading("Key Accomplishments:")
+        for accomplishment in data["accomplishments"]:
+            bullet(accomplishment, justify=True)
+
     # ─────────────────────────────────────────
     # CAREER TIMELINE — bullet format, immediately before Professional Experience.
     # The original source may store this information in a table; output is deliberately non-tabular.
     # ─────────────────────────────────────────
     timeline = [c for c in data.get("career_timeline", []) if c.get("company")]
+    timeline = sort_reverse_chronological(timeline)
+
+    # Avoid printing the same employer/tenure twice when a detailed Professional
+    # Experience block already represents that career-summary row. Keep any technology
+    # details from the timeline by attaching them to the matching detailed entry.
+    detailed_entries = (
+        list(data.get("professional_experience", []) or [])
+        + list(data.get("projects", []) or [])
+    )
+    detailed_pairs = set()
+    for record in timeline:
+        company_key = _source_norm(record.get("company"))
+        duration_key = _source_norm(record.get("duration"))
+        if not company_key or not duration_key:
+            continue
+        for item in detailed_entries:
+            if (
+                _source_norm(item.get("company")) == company_key
+                and _source_norm(item.get("duration")) == duration_key
+            ):
+                if to_text(record.get("technologies")) and not to_text(item.get("technologies")):
+                    item["technologies"] = to_text(record.get("technologies"))
+                detailed_pairs.add((company_key, duration_key))
+    timeline = [
+        record for record in timeline
+        if (_source_norm(record.get("company")), _source_norm(record.get("duration")))
+        not in detailed_pairs
+    ]
     if timeline:
         heading("Career Timeline:")
         for record in timeline:
@@ -1018,6 +1117,7 @@ def generate_nsight_docx(data, practice=None):
     # PROFESSIONAL EXPERIENCE — only roles with source responsibilities are included.
     # ─────────────────────────────────────────
     experience = data.get("professional_experience", []) + data.get("projects", [])
+    experience = sort_reverse_chronological(experience)
 
     def _dedupe_responsibilities(items):
         out, seen = [], set()
@@ -1078,6 +1178,11 @@ def generate_nsight_docx(data, practice=None):
                 if role:
                     p_role = new_para(keep_next=True)
                     run(p_role, f"Designation: {role}", bold=True)
+                technologies = to_text(item.get("technologies"))
+                if technologies:
+                    p_tech = new_para(keep_next=True)
+                    run(p_tech, "Technology: ", bold=True)
+                    run(p_tech, technologies)
                 if about:
                     p_about = new_para(keep_next=True)
                     run(p_about, "About Client:", bold=True)
@@ -1560,6 +1665,74 @@ def process_resume(filename, file_bytes):
 
 
 
+
+def validate_generated_docx(docx_bytes, resume_data):
+    """Fail safely if the generated DOCX lost required candidate content or template branding."""
+    from docx import Document
+
+    doc = Document(io.BytesIO(docx_bytes))
+    if not doc.sections:
+        raise RuntimeError("Generated resume has no page section.")
+
+    section = doc.sections[0]
+    header_images = section.header._element.xpath(".//wp:docPr")
+    footer_text = " ".join(p.text for p in section.footer.paragraphs)
+    if not header_images:
+        raise RuntimeError("Nsight logo is missing from the generated resume header.")
+    if "4655" not in footer_text or "Old Ironsides Drive" not in footer_text:
+        raise RuntimeError("The generated resume does not contain the current Nsight headquarters footer.")
+
+    body_parts = [p.text for p in doc.paragraphs]
+    for table in doc.tables:
+        for row in table.rows:
+            body_parts.extend(cell.text for cell in row.cells)
+    body_text = _source_norm(" ".join(body_parts))
+
+    required = []
+    def add(value, label):
+        value = to_text(value)
+        if value:
+            required.append((label, value))
+
+    add(resume_data.get("name"), "candidate name")
+    add(resume_data.get("title"), "candidate designation")
+    for field in ("summary", "key_points", "accomplishments", "certifications"):
+        for value in resume_data.get(field, []) or []:
+            add(value, field.replace("_", " "))
+    for group in resume_data.get("key_skills", []) or []:
+        add(group.get("heading"), "key skills heading")
+        for value in group.get("items", []) or []:
+            add(value, "key skills item")
+    for skill in resume_data.get("technical_skills", []) or []:
+        add(skill.get("category"), "technical skills category")
+        add(skill.get("detail"), "technical skill")
+    for record in resume_data.get("career_timeline", []) or []:
+        for field in ("company", "duration", "role", "technologies"):
+            add(record.get(field), "career timeline " + field)
+    for item in (resume_data.get("professional_experience", []) or []) + (resume_data.get("projects", []) or []):
+        # Match the renderer's intentional rule: an experience block needs a role
+        # and at least one responsibility to be printed as Professional Experience.
+        responsibilities = [to_text(x) for x in item.get("responsibilities", []) or [] if to_text(x)]
+        if not to_text(item.get("role")) or not responsibilities:
+            continue
+        for field in ("company", "duration", "role", "project", "client", "technologies", "about_client"):
+            add(item.get(field), "professional experience " + field)
+        for value in responsibilities:
+            add(value, "professional experience responsibility")
+    for edu in resume_data.get("education", []) or []:
+        value = ", ".join(x for x in (
+            to_text(edu.get("institution")), to_text(edu.get("location")),
+            to_text(edu.get("year")), to_text(edu.get("degree"))
+        ) if x)
+        add(value, "education")
+
+    missing = [(label, value) for label, value in required if _source_norm(value) not in body_text]
+    if missing:
+        preview = "; ".join(f"{label}: {value[:100]!r}" for label, value in missing[:8])
+        raise RuntimeError("Generated resume failed content-integrity verification. Missing from DOCX: " + preview)
+    return True
+
+
 def build_output(resume_data, filename, file_format, region=None, practice=None):
     """
     Returns (bytes, mimetype, output_filename).
@@ -1569,6 +1742,7 @@ def build_output(resume_data, filename, file_format, region=None, practice=None)
     """
     base_name = build_download_name(resume_data, fallback=filename.rsplit(".", 1)[0], region=region)
     docx_buf = generate_nsight_docx(resume_data, practice=practice)
+    validate_generated_docx(docx_buf.getvalue(), normalize_resume(resume_data))
 
     if file_format == "docx":
         return (docx_buf.getvalue(),
